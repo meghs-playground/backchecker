@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#111827">
+  <title>CHARUSAT Student Lookup</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <main class="shell">
+    <header>
+      <div class="eyebrow">CHARUSAT · FEES PORTAL</div>
+      <h1>Student lookup</h1>
+      <p class="sub">Look up one student or a range, review results, and export a CSV.</p>
+    </header>
+
+    <section id="loginCard" class="panel" hidden>
+      <h2>Sign in</h2>
+      <p class="muted">This deployment is password protected.</p>
+      <form id="loginForm">
+        <label for="password">App password</label>
+        <input id="password" type="password" autocomplete="current-password" required>
+        <button type="submit">Sign in</button>
+      </form>
+      <p id="loginError" class="error"></p>
+    </section>
+
+    <section id="appCard" hidden>
+      <section class="panel">
+        <div class="tabs">
+          <button class="tab active" data-mode="single" type="button">Single student</button>
+          <button class="tab" data-mode="batch" type="button">ID range</button>
+        </div>
+        <form id="lookupForm">
+          <div id="singleFields">
+            <label for="studentId">Student ID</label>
+            <input id="studentId" placeholder="e.g. D26CE143" autocomplete="off">
+          </div>
+          <div id="batchFields" hidden>
+            <div class="two">
+              <div><label for="startId">Start ID</label><input id="startId" placeholder="e.g. 25DCE000" autocomplete="off"></div>
+              <div><label for="endId">End ID</label><input id="endId" placeholder="e.g. 25DCE025" autocomplete="off"></div>
+            </div>
+            <p class="hint">Supported formats: 25CE001, D26CE143, 25DCE000, D26DCE000. Maximum 1,001 IDs per batch.</p>
+          </div>
+          <button id="runButton" type="submit">Start lookup</button>
+        </form>
+      </section>
+
+      <section id="progressPanel" class="panel" hidden>
+        <div class="progressTop"><strong id="progressText">Preparing…</strong><span id="progressCount"></span></div>
+        <div class="track"><div id="progressBar"></div></div>
+        <p id="jobState" class="muted">Connecting to the portal…</p>
+      </section>
+
+      <section id="resultsPanel" class="panel" hidden>
+        <div class="resultsHead">
+          <div><h2>Results</h2><p id="summary" class="muted"></p></div>
+          <button id="downloadButton" class="secondary" type="button" hidden>Download CSV</button>
+        </div>
+        <div class="tableWrap">
+          <table>
+            <thead><tr><th>Student ID</th><th>Name</th><th>Fee labels</th><th>Status</th></tr></thead>
+            <tbody id="resultsBody"></tbody>
+          </table>
+        </div>
+      </section>
+      <footer><span>Lookup runs on the server; keep this page open until the batch completes.</span><button id="logoutButton" class="link" type="button">Sign out</button></footer>
+    </section>
+    <p id="globalError" class="error"></p>
+  </main>
+<script>
+const authRequired = {{ 'true' if auth_required else 'false' }};
+let mode = "single", currentJob = null, pollTimer = null;
+const $ = id => document.getElementById(id);
+
+function showApp() {
+  $("loginCard").hidden = true;
+  $("appCard").hidden = false;
+}
+if (!authRequired || {{ 'true' if logged_in else 'false' }}) showApp();
+else $("loginCard").hidden = false;
+
+document.querySelectorAll(".tab").forEach(btn => btn.addEventListener("click", () => {
+  mode = btn.dataset.mode;
+  document.querySelectorAll(".tab").forEach(x => x.classList.toggle("active", x === btn));
+  $("singleFields").hidden = mode !== "single";
+  $("batchFields").hidden = mode !== "batch";
+}));
+
+$("loginForm").addEventListener("submit", async e => {
+  e.preventDefault();
+  const r = await fetch("/login", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({password:$("password").value})});
+  const d = await r.json();
+  if (!r.ok) {$("loginError").textContent = d.error || "Sign-in failed."; return;}
+  showApp();
+});
+
+$("logoutButton").addEventListener("click", async () => {
+  await fetch("/logout", {method:"POST"});
+  location.reload();
+});
+
+$("lookupForm").addEventListener("submit", async e => {
+  e.preventDefault();
+  $("globalError").textContent = "";
+  $("runButton").disabled = true;
+  $("resultsPanel").hidden = true;
+  $("progressPanel").hidden = false;
+  $("progressText").textContent = "Starting lookup…";
+  $("progressCount").textContent = "";
+  $("progressBar").style.width = "0%";
+  const payload = mode === "single"
+    ? {mode, student_id:$("studentId").value}
+    : {mode, start:$("startId").value, end:$("endId").value};
+  try {
+    const r = await fetch("/api/jobs", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(payload)});
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || "Could not start lookup.");
+    currentJob = d.job_id;
+    $("progressText").textContent = "Looking up students";
+    $("progressCount").textContent = `0 / ${d.total}`;
+    poll();
+  } catch(err) {
+    $("globalError").textContent = err.message;
+    $("runButton").disabled = false;
+    $("progressPanel").hidden = true;
+  }
+});
+
+async function poll() {
+  if (!currentJob) return;
+  try {
+    const r = await fetch(`/api/jobs/${currentJob}`);
+    const job = await r.json();
+    if (!r.ok) throw new Error(job.error || "Could not read job status.");
+    const pct = job.total ? Math.round(job.completed / job.total * 100) : 0;
+    $("progressBar").style.width = pct + "%";
+    $("progressCount").textContent = `${job.completed} / ${job.total}`;
+    $("jobState").textContent = job.state === "done" ? "Finished." : "Querying the CHARUSAT portal…";
+    renderRows(job.results || []);
+    if (job.state === "done") {
+      $("progressText").textContent = "Lookup complete";
+      $("resultsPanel").hidden = false;
+      $("downloadButton").hidden = job.total <= 1;
+      $("summary").textContent = `${job.results.length} result(s) returned.`;
+      $("runButton").disabled = false;
+      return;
+    }
+    pollTimer = setTimeout(poll, 1200);
+  } catch(err) {
+    $("globalError").textContent = err.message;
+    $("runButton").disabled = false;
+  }
+}
+
+function renderRows(rows) {
+  const body = $("resultsBody");
+  body.replaceChildren();
+  for (const row of rows) {
+    const tr = document.createElement("tr");
+    for (const value of [row.student_id, row.name, row.fees, row.status]) {
+      const td = document.createElement("td");
+      td.textContent = value || "—";
+      tr.appendChild(td);
+    }
+    const status = tr.lastElementChild;
+    status.className = "status " + (row.status === "BACKLOG" ? "backlog" : row.status === "NO_BACKLOG" ? "clear" : "other");
+    body.appendChild(tr);
+  }
+  $("resultsPanel").hidden = rows.length === 0;
+}
+
+$("downloadButton").addEventListener("click", () => {
+  if (currentJob) window.location.href = `/api/jobs/${currentJob}/csv`;
+});
+</script>
+</body>
+</html>

@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: charusat-student-lookup
+    runtime: python
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn app:app --workers 1 --threads 8 --timeout 120
+    envVars:
+      - key: APP_PASSWORD
+        sync: false
+      - key: SECRET_KEY
+        generateValue: true
+      - key: MAX_WORKERS
+        value: "8"
+      - key: REQUEST_INTERVAL
+        value: "0.35"
